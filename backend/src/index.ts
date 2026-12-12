@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import express, {
   type RequestHandler,
   type ErrorRequestHandler,
@@ -242,6 +243,10 @@ const errors: ErrorRequestHandler = (error, _req, res, _next) => {
     .status(500)
     .json({ error: "Could not complete the request. Please retry." });
 };
+if (process.env.SERVE_FRONTEND === "1") {
+  const site = fileURLToPath(new URL("../../frontend/out/", import.meta.url));
+  app.use(express.static(site, { extensions: ["html"] }));
+}
 app.use(errors);
 app.listen(Number(process.env.PORT ?? 4000), () =>
   console.log("Express ready"),

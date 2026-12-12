@@ -9,7 +9,9 @@
     "dev": "concurrently -k \"npm run dev -w frontend\" \"npm run dev:api\"",
     "dev:api": "npm run dev -w backend",
     "build": "npm run build --workspaces",
-    "worker": "npm run worker -w backend"
+    "worker": "npm run worker -w backend",
+    "build:render": "STATIC_EXPORT=1 NEXT_PUBLIC_API_URL= npm run build",
+    "start": "SERVE_FRONTEND=1 npm start -w backend"
   },
   "devDependencies": {
     "concurrently": "^10.1.0",
