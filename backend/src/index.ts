@@ -245,7 +245,10 @@ const errors: ErrorRequestHandler = (error, _req, res, _next) => {
 };
 if (process.env.SERVE_FRONTEND === "1") {
   const site = fileURLToPath(new URL("../../frontend/out/", import.meta.url));
-  app.use(express.static(site, { extensions: ["html"] }));
+  app.get(["/documents", "/chat"], (req, res) => {
+    res.sendFile(req.path.startsWith("/chat") ? "chat.html" : "documents.html", { root: site });
+  });
+  app.use(express.static(site));
 }
 app.use(errors);
 app.listen(Number(process.env.PORT ?? 4000), () =>
