@@ -1,0 +1,17 @@
+{
+  "name": "virallens-document-chat",
+  "private": true,
+  "workspaces": [
+    "frontend",
+    "backend"
+  ],
+  "scripts": {
+    "dev": "concurrently -k \"npm run dev -w frontend\" \"npm run dev:api\"",
+    "dev:api": "npm run dev -w backend",
+    "build": "npm run build --workspaces"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0",
+    "prettier": "^3.10.2"
+  }
+}
