@@ -8,7 +8,8 @@
   "scripts": {
     "dev": "concurrently -k \"npm run dev -w frontend\" \"npm run dev:api\"",
     "dev:api": "npm run dev -w backend",
-    "build": "npm run build --workspaces"
+    "build": "npm run build --workspaces",
+    "worker": "npm run worker -w backend"
   },
   "devDependencies": {
     "concurrently": "^10.1.0",

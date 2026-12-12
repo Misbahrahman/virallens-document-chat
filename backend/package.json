@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "node --env-file-if-exists=.env.local --watch --experimental-strip-types src/index.ts",
     "build": "tsc",
-    "start": "node --env-file-if-exists=.env.local dist/index.js"
+    "start": "node --env-file-if-exists=.env.local dist/index.js",
+    "worker": "node --env-file-if-exists=.env.local --experimental-strip-types src/standalone.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",

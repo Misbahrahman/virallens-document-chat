@@ -1,22 +1,16 @@
-import express, { type ErrorRequestHandler } from "express";
+import express, {
+  type RequestHandler,
+  type ErrorRequestHandler,
+} from "express";
 import cors from "cors";
 import multer from "multer";
 import { rateLimit } from "express-rate-limit";
 import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
-import { answer, indexPdf, Problem } from "./rag.ts";
+import { answer, Problem } from "./rag.ts";
 
-const env = z
-  .object({
-    SUPABASE_URL: z.url(),
-    SUPABASE_PUBLISHABLE_KEY: z.string().min(1),
-    SUPABASE_SECRET_KEY: z.string().min(1),
-    GEMINI_API_KEY: z.string().min(1),
-  })
-  .parse(process.env);
-const auth = { persistSession: false, autoRefreshToken: false };
-const admin = createClient(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY, { auth });
-const bucket = admin.storage.from("documents");
+import { env, auth, admin, bucket } from "./db.ts";
+import { runWorker, startWorker } from "./worker.ts";
 const app = express();
 app.use(cors({ origin: process.env.FRONTEND_URL ?? "http://localhost:3000" }));
 app.use(express.json({ limit: "12kb" }));
@@ -41,61 +35,11 @@ const limit = rateLimit({
   message: { error: "Please wait a minute and retry." },
 });
 const upload = multer({ limits: { fileSize: 10485760, files: 1, fields: 0 } });
-// One worker per single-instance Express deployment. The processing rows are the queue.
-let processing = false;
-async function drainQueue() {
-  if (processing) return;
-  processing = true;
-  try {
-    while (true) {
-      const { data: doc } = await admin
-        .from("documents")
-        .select("id,user_id,created_at")
-        .eq("status", "processing")
-        .order("created_at")
-        .limit(1)
-        .maybeSingle()
-        .throwOnError();
-      if (!doc) return;
-      try {
-        const { data: file, error } = await bucket.download(
-          doc.user_id + "/" + doc.id + ".pdf",
-        );
-        if (error) {
-          // An upload may still be in flight when a worker finds its row.
-          if (Date.now() - Date.parse(doc.created_at) < 120000) return;
-          throw new Problem(503, "Upload interrupted. Please retry.");
-        }
-        await admin
-          .from("document_chunks")
-          .delete()
-          .eq("document_id", doc.id)
-          .throwOnError();
-        await indexPdf(admin, doc.id, Buffer.from(await file.arrayBuffer()));
-      } catch (error) {
-        const message =
-          error instanceof Problem
-            ? error.message
-            : "Unable to index this document. Please retry.";
-        await admin
-          .from("documents")
-          .update({ status: "failed", error: message })
-          .eq("id", doc.id)
-          .eq("status", "processing")
-          .throwOnError();
-      }
-    }
-  } finally {
-    processing = false;
-  }
+const embedded = process.env.WORKER_MODE !== "external";
+if (embedded) runWorker();
+function wakeWorker() {
+  if (embedded) startWorker();
 }
-function startWorker() {
-  void drainQueue().catch(() =>
-    console.error("Indexing paused. Will retry on the next check."),
-  );
-}
-startWorker();
-setInterval(startWorker, 30000).unref();
 app.get("/api/documents", async (_req, res) => {
   const { data } = await res.locals.db
     .from("documents")
@@ -103,7 +47,7 @@ app.get("/api/documents", async (_req, res) => {
     .throwOnError();
   res.json(data);
 });
-app.post("/api/documents", limit, upload.single("file"), async (req, res) => {
+const uploadPdf: RequestHandler = async (req, res) => {
   const file = req.file;
   if (
     !file ||
@@ -112,21 +56,22 @@ app.post("/api/documents", limit, upload.single("file"), async (req, res) => {
   )
     throw new Problem(400, "Select a PDF up to 10 MB.");
   const uid = res.locals.uid;
-  const { data: old } = await admin
-    .from("documents")
-    .select("*")
-    .eq("user_id", uid)
-    .maybeSingle()
-    .throwOnError();
-  if (old) {
-    if (old.status !== "failed")
-      throw new Problem(409, "This account already has a PDF.");
-    const { error } = await bucket.remove([uid + "/" + old.id + ".pdf"]);
-    if (error) throw error;
+  const target = req.params.id ? z.uuid().parse(req.params.id) : null;
+  if (target) {
+    const { data: original } = await res.locals.db
+      .from("documents")
+      .select("id,status,replaces_id")
+      .eq("id", target)
+      .maybeSingle()
+      .throwOnError();
+    if (!original) throw new Problem(404, "PDF unavailable.");
+    if (original.replaces_id || original.status === "processing")
+      throw new Problem(409, "Wait for indexing to finish.");
     await admin
       .from("documents")
       .delete()
-      .eq("id", old.id)
+      .eq("user_id", uid)
+      .eq("replaces_id", target)
       .eq("status", "failed")
       .throwOnError();
   }
@@ -134,11 +79,14 @@ app.post("/api/documents", limit, upload.single("file"), async (req, res) => {
     .from("documents")
     .insert({
       user_id: uid,
+      replaces_id: target,
       name: Buffer.from(file.originalname, "latin1").toString("utf8"),
       size: file.size,
     })
     .select()
     .single();
+  if (error?.code === "23503")
+    throw new Problem(409, "The original PDF has changed.");
   if (error?.code === "23505")
     throw new Problem(409, "A PDF is already being processed.");
   if (error) throw error;
@@ -155,8 +103,39 @@ app.post("/api/documents", limit, upload.single("file"), async (req, res) => {
       .throwOnError();
     throw new Problem(503, "Storage upload failed. Retry.");
   }
+  // Deletion can race the Storage write. Requeue a late object even if cleanup already ran.
+  const { data: exists } = await admin
+    .from("documents")
+    .select("id")
+    .eq("id", doc.id)
+    .maybeSingle()
+    .throwOnError();
+  if (!exists) {
+    await admin
+      .from("file_cleanup")
+      .upsert({ path, retry_at: new Date().toISOString() })
+      .throwOnError();
+    wakeWorker();
+    throw new Problem(409, "This upload was cancelled.");
+  }
   res.status(202).json(doc);
-  startWorker();
+  wakeWorker();
+};
+app.post("/api/documents", limit, upload.single("file"), uploadPdf);
+app.put("/api/documents/:id", limit, upload.single("file"), uploadPdf);
+app.delete("/api/documents/:id", async (req, res) => {
+  const id = z.uuid().parse(req.params.id);
+  const { data } = await admin
+    .from("documents")
+    .delete()
+    .eq("id", id)
+    .eq("user_id", res.locals.uid)
+    .select("id")
+    .maybeSingle()
+    .throwOnError();
+  if (!data) throw new Problem(404, "PDF unavailable.");
+  wakeWorker();
+  res.json({ deleted: id });
 });
 app.get("/api/documents/:id/file", async (req, res) => {
   const { data } = await res.locals.db
@@ -174,12 +153,14 @@ app.get("/api/documents/:id/file", async (req, res) => {
   if (signed.error) throw signed.error;
   res.json({ url: signed.data.signedUrl });
 });
-app.get("/api/conversations", async (_req, res) => {
-  const { data } = await res.locals.db
+app.get("/api/conversations", async (req, res) => {
+  const target = z.uuid().optional().parse(req.query.documentId);
+  const query = res.locals.db
     .from("conversations")
     .select("*")
-    .order("created_at", { ascending: false })
-    .throwOnError();
+    .order("created_at", { ascending: false });
+  if (target) query.eq("document_id", target);
+  const { data } = await query.throwOnError();
   res.json(data);
 });
 app.get("/api/conversations/:id", async (req, res) => {
@@ -192,19 +173,19 @@ app.get("/api/conversations/:id", async (req, res) => {
   res.json(data);
 });
 app.post("/api/chat", limit, async (req, res) => {
-  const { message, conversationId } = z
+  const { message, conversationId, documentId } = z
     .object({
       message: z.string().trim().min(1).max(1000),
       conversationId: z.uuid().optional(),
+      documentId: z.uuid().optional(),
     })
     .parse(req.body);
   const db = res.locals.db;
-  const { data: doc } = await db
-    .from("documents")
-    .select("id")
-    .eq("status", "ready")
-    .maybeSingle()
-    .throwOnError();
+  const docs = db.from("documents").select("id").eq("status", "ready");
+  if (documentId) docs.eq("id", documentId);
+  const { data: matches } = await docs.limit(2).throwOnError();
+  if (matches.length > 1) throw new Problem(400, "Select a PDF to chat with.");
+  const doc = matches[0];
   if (!doc) throw new Problem(409, "Wait for your PDF to finish processing.");
   let history = [];
   if (conversationId) {

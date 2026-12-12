@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
-  Check,
   Eye,
   EyeOff,
   FileText,
@@ -16,8 +15,9 @@ import {
   X,
 } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
+  Suspense,
   createContext,
   useContext,
   useEffect,
@@ -41,20 +41,20 @@ import type { Session } from "@supabase/supabase-js";
 const SessionContext = createContext<{
   ready: boolean;
   session: Session | null;
-  doc?: DocumentRecord;
+  docs: DocumentRecord[];
   error: string;
   refresh: () => void;
-}>({ ready: false, session: null, error: "", refresh: () => {} });
+}>({ ready: false, docs: [], session: null, error: "", refresh: () => {} });
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [ready, setReady] = useState(false);
-  const [doc, setDoc] = useState<DocumentRecord>();
+  const [docs, setDocs] = useState<DocumentRecord[]>([]);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     const { data } = supabase.auth.onAuthStateChange((event, current) => {
       if (event === "SIGNED_OUT") {
-        setDoc(undefined);
+        setDocs([]);
         setError("");
       }
       setSession(current);
@@ -69,11 +69,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     let timer: ReturnType<typeof setTimeout>;
     async function load() {
       try {
-        const [record] = await api<DocumentRecord[]>("documents");
+        const records = await api<DocumentRecord[]>("documents");
         if (cancelled) return;
-        setDoc(record);
+        setDocs(records);
         setError("");
-        if (record?.status === "processing") timer = setTimeout(load, 2500);
+        timer = setTimeout(
+          load,
+          records.some((d) => d.status === "processing") ? 2500 : 30000,
+        );
       } catch (e) {
         if (!cancelled) setError(describe(e));
       } finally {
@@ -91,7 +94,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       value={{
         session,
         ready,
-        doc,
+        docs,
         error,
         refresh: () => setRevision((v) => v + 1),
       }}
@@ -240,8 +243,9 @@ function Workspace({
     session,
     error: loadError,
     refresh,
-    doc,
+    docs,
   } = useContext(SessionContext);
+  const doc = docs.find((d) => d.status === "ready");
   const router = useRouter();
   const allowed = session && (!needsDocument || doc?.status === "ready");
   useEffect(() => {
@@ -287,141 +291,210 @@ function Workspace({
 }
 
 export function DocumentsScreen() {
-  const { session, doc, refresh } = useContext(SessionContext);
+  const { docs, refresh } = useContext(SessionContext);
+  const originals = docs.filter((d) => !d.replaces_id);
   const picker = useRef<HTMLInputElement>(null);
+  const [target, setTarget] = useState<DocumentRecord>();
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const activeUpload = useRef(false);
-  const document = doc?.status === "failed" ? undefined : doc;
-
-  async function upload(file?: File) {
-    if (!file || !session || document || activeUpload.current) return;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [action, setAction] = useState<"replace" | "delete">("delete");
+  function choose(doc?: DocumentRecord) {
+    setTarget(doc);
+    picker.current?.click();
+  }
+  function confirm(doc: DocumentRecord, operation: "delete" | "replace") {
+    setAction(operation);
+    setTarget(doc);
+    dialog.current?.showModal();
+  }
+  async function change(doc?: DocumentRecord, file?: File) {
+    if (busy) return;
     setError("");
-    if (!/\.pdf$/i.test(file.name) || file.size > 10485760) {
-      setError("Choose a PDF that is 10 MB or smaller.");
-      return;
-    }
-    activeUpload.current = true;
-    setChecking(true);
+    setBusy(true);
     try {
-      const signature = await file.slice(0, 5).text();
-      if (signature !== "%PDF-") {
-        setError("This file could not be opened as a PDF.");
-        return;
-      }
-      const body = new FormData();
-      body.append("file", file);
-      await api("documents", body);
-      refresh();
+      const path = doc ? "documents/" + doc.id : "documents";
+      if (file) {
+        if (
+          !/\.pdf$/i.test(file.name) ||
+          file.size > 10485760 ||
+          (await file.slice(0, 5).text()) !== "%PDF-"
+        )
+          throw new Error("Choose a PDF up to 10 MB.");
+        const body = new FormData();
+        body.append("file", file);
+        await api(path, body, doc ? "PUT" : "POST");
+      } else if (doc) await api(path, undefined, "DELETE");
     } catch (e) {
       setError(describe(e));
-      refresh();
     } finally {
-      activeUpload.current = false;
-      setChecking(false);
+      refresh();
+      setBusy(false);
     }
   }
-
   return (
     <Workspace>
       <main className="document-main enter">
         <div className="page-title">
           <h1>Documents</h1>
           <p>
-            {document
-              ? "Start a conversation about your PDF."
-              : "Upload one PDF to start a conversation."}
+            {originals.length
+              ? "Choose a PDF to open its chat."
+              : "Upload a PDF to start a conversation."}
           </p>
         </div>
-        {document ? (
-          <>
-            <div className="document-row">
-              <span className="file-icon">
-                <FileText />
-              </span>
-              <div className="document-info">
-                <strong>{document.name}</strong>
-                <span>
-                  {document.size >= 1024 * 1024
-                    ? `${(document.size / (1024 * 1024)).toFixed(1)} MB`
-                    : `${Math.max(1, Math.round(document.size / 1024))} KB`}{" "}
-                </span>
-              </div>
-              <span className="ready">
-                {document.status === "ready" ? (
-                  <>
-                    <Check /> Ready
-                  </>
-                ) : (
-                  "Processing…"
-                )}
-              </span>
-              {document.status === "ready" && <PdfLink id={document.id} />}
-            </div>
-            {document.status === "ready" && (
-              <div className="document-actions">
-                <Link href="/chat" className="primary">
-                  Start chat <ArrowRight />
-                </Link>
-              </div>
-            )}
-          </>
+        <input
+          type="file"
+          hidden
+          accept=".pdf,application/pdf"
+          ref={picker}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void change(target, file);
+            e.target.value = "";
+          }}
+        />
+        {originals.length > 0 ? (
+          <button
+            className="primary mb-6"
+            disabled={busy}
+            onClick={() => choose()}
+          >
+            <Plus />
+            Add PDF
+          </button>
         ) : (
-          <>
-            <input
-              ref={picker}
-              type="file"
-              accept=".pdf,application/pdf"
-              hidden
-              onChange={(event) => {
-                void upload(event.target.files?.[0]);
-                event.target.value = "";
-              }}
-            />
-            <section
-              className={`dropzone ${dragging ? "dragging" : ""}`}
-              onDragOver={(event) => {
-                event.preventDefault();
-                setDragging(true);
-              }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={(event) => {
-                event.preventDefault();
-                setDragging(false);
-                void upload(event.dataTransfer.files[0]);
+          <section
+            className={"dropzone " + (dragging ? "dragging" : "")}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              const file = e.dataTransfer.files[0];
+              if (file) void change(undefined, file);
+            }}
+          >
+            <span className="file-icon">
+              <Upload />
+            </span>
+            <h2>Upload your first PDF</h2>
+            <p>Drag and drop a PDF up to 10 MB.</p>
+            <button
+              className="primary"
+              disabled={busy}
+              onClick={() => choose()}
+            >
+              Choose PDF <ArrowRight />
+            </button>
+          </section>
+        )}
+        {busy && <p role="status">Updating documents…</p>}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        {originals.map((doc) => {
+          const staged = docs.find((d) => d.replaces_id === doc.id);
+          const ready = doc.status === "ready";
+          const processing =
+            doc.status === "processing" || staged?.status === "processing";
+          return (
+            <article key={doc.id} className="border-t border-slate-200 py-4">
+              <div className="flex items-center gap-3">
+                <span className="file-icon">
+                  <FileText />
+                </span>
+                <div className="document-info">
+                  <strong>{doc.name}</strong>
+                  <span>
+                    {Math.max(1, Math.round(doc.size / 1024))} KB ·{" "}
+                    {ready
+                      ? "Ready"
+                      : doc.status === "failed"
+                        ? "Failed"
+                        : "Processing…"}
+                  </span>
+                </div>
+                {ready && <PdfLink id={doc.id} />}
+              </div>
+              {staged && (
+                <p className="muted mt-2 text-sm break-all">
+                  {staged.status === "failed"
+                    ? "Replacement failed. "
+                    : "Indexing " + staged.name + ". "}
+                  {ready ? "Your current PDF is still available." : ""}
+                </p>
+              )}
+              {(staged?.error || doc.error) && (
+                <p className="error text-sm">{staged?.error || doc.error}</p>
+              )}
+              <div className="flex items-center flex-wrap gap-1 mt-3">
+                <button
+                  className="quiet"
+                  disabled={busy || processing}
+                  onClick={() => confirm(doc, "replace")}
+                >
+                  {ready ? "Replace" : "Retry"}
+                </button>
+                <button
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() => confirm(doc, "delete")}
+                >
+                  Delete
+                </button>
+                {ready && (
+                  <Link
+                    className="primary ml-auto"
+                    href={"/chat?document=" + doc.id}
+                  >
+                    Start chat <ArrowRight />
+                  </Link>
+                )}
+              </div>
+            </article>
+          );
+        })}
+        <p className="muted mt-4 text-sm">
+          Use non-sensitive PDFs up to 10 MB and 100 pages each. Gemini
+          processes the text and questions.
+        </p>
+        <dialog ref={dialog} aria-labelledby="operation-title">
+          <h2 id="operation-title">
+            {action === "delete" ? "Delete PDF?" : "Choose a replacement PDF"}
+          </h2>
+          <p className="my-4 break-all">{target?.name}</p>
+          <p className="muted">
+            {action === "delete"
+              ? "This permanently removes the PDF, any pending replacement and all its chats."
+              : "Once the new PDF is ready, it will replace this file and clear its chats. If indexing fails, the current file stays available."}
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button className="quiet" onClick={() => dialog.current?.close()}>
+              Cancel
+            </button>
+            <button
+              className="primary"
+              onClick={() => {
+                dialog.current?.close();
+                if (action === "delete") void change(target);
+                else choose(target);
               }}
             >
-              <span className="file-icon">
-                <Upload />
-              </span>
-              <h2>Upload your first PDF</h2>
-              <p>Drag and drop a PDF up to 10 MB.</p>
-              <button
-                className="primary"
-                disabled={checking}
-                onClick={() => picker.current?.click()}
-              >
-                {checking ? "Checking PDF…" : "Choose PDF"} <ArrowRight />
-              </button>
-            </section>
-            {(error || doc?.error) && (
-              <p className="error" role="alert">
-                {error || doc?.error}
-              </p>
-            )}
-            <p className="muted mt-4 text-sm">
-              Use a non-sensitive PDF. Gemini processes the text and questions.
-              You can upload one file per account and can’t replace or delete it
-              in this demo.
-            </p>
-          </>
-        )}
+              {action === "delete" ? "Delete PDF" : "Choose PDF"}
+            </button>
+          </div>
+        </dialog>
       </main>
     </Workspace>
   );
 }
-
 function PdfLink({ id, page }: { id: string; page?: number }) {
   const [error, setError] = useState("");
   async function open() {
@@ -447,10 +520,32 @@ function PdfLink({ id, page }: { id: string; page?: number }) {
 }
 
 export function ChatScreen() {
-  const { doc } = useContext(SessionContext);
+  return (
+    <Suspense>
+      <SelectedChat />
+    </Suspense>
+  );
+}
+function SelectedChat() {
+  const { docs } = useContext(SessionContext);
+  const id = useSearchParams().get("document");
+  const available = docs.filter((d) => d.status === "ready");
+  const doc = id
+    ? available.find((d) => d.id === id)
+    : available.length === 1
+      ? available[0]
+      : undefined;
   return (
     <Workspace needsDocument>
-      {doc && <Chat key={doc.id} doc={doc} />}
+      {doc ? (
+        <Chat key={doc.id} doc={doc} />
+      ) : (
+        <main className="document-main">
+          <Link href="/documents" className="text-button">
+            Choose an available PDF
+          </Link>
+        </main>
+      )}
     </Workspace>
   );
 }
@@ -470,7 +565,9 @@ function Chat({ doc }: { doc: DocumentRecord }) {
     let cancelled = false;
     async function load() {
       try {
-        const list = await api<Conversation[]>("conversations");
+        const list = await api<Conversation[]>(
+          "conversations?documentId=" + doc.id,
+        );
         const id = list[0]?.id;
         const messages = id ? await api<Message[]>("conversations/" + id) : [];
         if (!cancelled) {
@@ -519,7 +616,11 @@ function Chat({ doc }: { doc: DocumentRecord }) {
     try {
       const reply = await api<{ conversationId: string; messages: Message[] }>(
         "chat",
-        { message: question, conversationId: chatId || undefined },
+        {
+          documentId: doc.id,
+          message: question,
+          conversationId: chatId || undefined,
+        },
       );
       if (!chatId)
         setChats([

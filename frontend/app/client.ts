@@ -8,6 +8,7 @@ export type DocumentRecord = {
   id: string;
   name: string;
   size: number;
+  replaces_id: string | null;
   status: "ready" | "processing" | "failed";
   error?: string;
 };
@@ -24,6 +25,7 @@ export function describe(error: unknown) {
 export async function api<T>(
   path: string,
   body?: FormData | object,
+  method = body ? "POST" : "GET",
 ): Promise<T> {
   const {
     data: { session },
@@ -38,7 +40,7 @@ export async function api<T>(
     (process.env.NEXT_PUBLIC_API_URL ?? "") + "/api/" + path,
     {
       headers,
-      method: body ? "POST" : "GET",
+      method,
       body: body instanceof FormData ? body : JSON.stringify(body),
       cache: "no-store",
     },
