@@ -1,12 +1,47 @@
 # Document Chat
 
-Sign up, upload text-based PDFs and choose one per chat, then ask questions and open cited passages. Use synthetic or public test material. This demo sends document text and questions to Gemini. See [document lifecycle](PHASE_2.md) for replacement and deletion behavior.
+[Try Document Chat on Render](https://virallens-document-chat.onrender.com). The first request can take about a minute if the free instance is asleep.
 
-## Local setup
+Sign up, upload a text-based PDF and wait for **Ready**. Select **Start chat**, ask a question and click the page citation to check the source. Use public or synthetic files because Gemini processes document text and questions.
 
-Use Node 22.18+ and npm. Run `npm ci` at the repository root. For a fresh Supabase project, enable email/password sign-in and run [001](supabase/migrations/001.sql) and [002](supabase/migrations/002.sql) in sequence once in SQL Editor. The demo allows immediate sign-up with email confirmation disabled. Email ownership is unverified. For verified sign-ups configure SMTP and confirmation redirects.
+## Run locally
 
-Copy each workspace’s `.env.example` to `.env.local` and fill in the project URL and keys from Supabase. The frontend receives the publishable key. Keep the secret key and Gemini key in the backend. Run `npm run dev` from the root for http://localhost:3000 and http://localhost:4000/health. Run `npm run build` to compile both applications. To test the compiled builds, stop dev and run `npm start -w backend` and `npm start -w frontend` in separate terminals.
+Contact the repository owner, **Misbahur Rahman**, for the local test environment files. You can reply to my submission email to arrange a secure handoff. Use dedicated test credentials and keep both files out of Git.
+
+1. Install Node.js 22.18 or later and npm. Clone the repository and open its root directory.
+2. Save the two files as `frontend/.env.local` and `backend/.env.local`. The frontend uses the Supabase URL, publishable key and API URL. Only the backend needs the Supabase secret and Gemini key.
+3. From the repository root, run the following commands.
+
+```sh
+npm ci
+npm run dev
+```
+
+Open [the app](http://localhost:3000) and check [API health](http://localhost:4000/health). This starts Next.js, Express and one indexing worker. If the supplied project already has a worker running, use `WORKER_MODE=external npm run dev` instead.
+
+To use your own Supabase project, enable email/password sign-in, run [001](supabase/migrations/001.sql) then [002](supabase/migrations/002.sql) once in SQL Editor, and fill in copies of the [frontend](frontend/.env.example) and [backend](backend/.env.example) environment templates. The demo allows immediate sign-up, so email ownership is unverified.
+
+To reproduce the single-service Render build on macOS or Linux, stop the dev servers and run `npm run build:render && npm start`. Open http://localhost:4000.
+
+## Decisions and trade-offs
+
+I kept each chat tied to one PDF so a reviewer can tell which document an answer came from. PostgreSQL handles both access control and vector search, which keeps ownership checks close to the data. Exact search is practical at this scale. I would measure retrieval latency before adding an approximate index.
+
+The decision I’d defend is when a replacement takes effect. The current PDF stays available until the new one finishes indexing. A successful switch clears the old chats to prevent outdated answers from resurfacing. That costs users their previous conversation history. Deleting a PDF removes its searchable content and chats immediately, then a worker removes the file from storage. [Document lifecycle](PHASE_2.md)
+
+I left out cross-document answers and OCR. Combining sources requires handling conflicting versions, and scanned pages need a separate extraction and accuracy check. The biggest risks are leaking another account’s data, retrieving a misleading passage and following instructions embedded in a PDF. I tested with two accounts, checked a question the PDF couldn’t answer, and tried both a corrupt replacement and one that changed an answer.
+
+## How I used Codex
+
+These are condensed versions of my prompts, grouped by stage.
+
+1. **Research.** Compare ways to build RAG in TypeScript. What can Supabase handle for login, private PDFs and vector search? Check which Gemini models work with my key.
+2. **High-level design.** Plan three stages. Build the mobile login, document library and chat first. Connect Supabase, Express and retrieval next. Then deploy and test the hosted app.
+3. **Detailed design.** Sketch the tables, ownership rules and API routes. Trace one PDF from upload to page-level chunks and one question through similarity search, citations and follow-ups.
+4. **Iteration.** Start with one PDF. Once that works, add multiple uploads, replacement and deletion. Test what happens when indexing fails and when a new file changes an answer.
+5. **Deployment.** Use the browser to configure Supabase and Render. Serve the Next.js export through Express and test the public routes with a sample PDF.
+
+One issue I caught was in the first upload handler. Codex had put cleanup of a previous failed file inside the ordinary upload path. That worked under the one-file limit, but adding another PDF should never decide which earlier file to remove. I separated adding a file from replacing a specific ID. I checked the change by uploading two PDFs, trying a broken replacement and confirming that the original stayed readable. A valid replacement then changed the answer from 8 AM to 11 AM.
 
 ## Data flow
 
@@ -21,7 +56,7 @@ Gemini embedding-001 produces 768 dimensions for passages and queries. The query
 Use a Supabase bearer token for all routes under `/api`.
 
 - `GET /health` checks the server process.
-- `GET /api/documents` lists the caller’s document and processing state.
+- `GET /api/documents` lists the caller’s documents and their processing states.
 - `POST /api/documents` accepts a multipart `file` and returns 202. Send one file per request.
 - `PUT /api/documents/:id` stages a multipart replacement and returns its new ID. Poll the list until ready.
 - `DELETE /api/documents/:id` removes the document and dependent records and queues file cleanup.
